@@ -38,6 +38,7 @@ type Update struct {
 	Available bool   `json:"available"`
 	Target    string `json:"target,omitempty"`
 	Type      string `json:"type,omitempty"`
+	Unknown   bool   `json:"unknown,omitempty"`
 }
 type Cache struct {
 	CheckedAt time.Time         `json:"checked_at"`
@@ -203,59 +204,74 @@ func loadCache() (Cache, error) {
 	c := Cache{Updates: map[string]Update{}}
 	return c, readJSON(cachePath(), &c)
 }
+
+// cupUpdate accepts the detailed Cup v3 server response. Unknown results must not
+// be interpreted as available upgrades. The deprecated CLI map shape is also accepted.
 func cupUpdate(r io.Reader) (map[string]Update, error) {
 	var doc struct {
-		Images map[string]json.RawMessage `json:"images"`
-		Data   map[string]json.RawMessage `json:"data"`
+		Images json.RawMessage `json:"images"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r, 8<<20)).Decode(&doc); err != nil {
 		return nil, err
 	}
-	images := doc.Images
-	if len(images) == 0 {
-		images = doc.Data
-	}
-	if images == nil {
-		return nil, errors.New("Cup response has no images/data object")
+	if len(doc.Images) == 0 {
+		return nil, errors.New("Cup response has no images field")
 	}
 	updates := map[string]Update{}
-	for name, raw := range images {
-		u := Update{Image: name}
-		var b bool
-		if json.Unmarshal(raw, &b) == nil {
-			u.Available = !b
+	switch doc.Images[0] {
+	case '[':
+		var images []struct {
+			Reference string `json:"reference"`
+			Result    struct {
+				HasUpdate *bool `json:"has_update"`
+				Info      struct {
+					Type              string `json:"type"`
+					NewTag            string `json:"new_tag"`
+					VersionUpdateType string `json:"version_update_type"`
+				} `json:"info"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(doc.Images, &images); err != nil {
+			return nil, err
+		}
+		for _, image := range images {
+			if image.Reference == "" {
+				return nil, errors.New("Cup image missing reference")
+			}
+			u := Update{Image: image.Reference}
+			if image.Result.HasUpdate != nil {
+				u.Available = *image.Result.HasUpdate
+			} else {
+				u.Unknown = true
+			}
+			if u.Available && image.Result.Info.Type == "version" {
+				u.Target = image.Result.Info.NewTag
+				u.Type = image.Result.Info.VersionUpdateType
+			} else if u.Available && image.Result.Info.Type == "digest" {
+				u.Type = "digest"
+			}
+			updates[u.Image] = u
+		}
+	case '{':
+		var images map[string]*bool
+		if err := json.Unmarshal(doc.Images, &images); err != nil {
+			return nil, err
+		}
+		for name, available := range images {
+			u := Update{Image: name}
+			if available != nil {
+				u.Available = *available
+			} else {
+				u.Unknown = true
+			}
 			updates[name] = u
-			continue
 		}
-		var obj map[string]json.RawMessage
-		if json.Unmarshal(raw, &obj) != nil {
-			return nil, fmt.Errorf("unknown Cup entry for %s", name)
-		}
-		for _, key := range []string{"update_available", "has_update", "updateAvailable"} {
-			if v, ok := obj[key]; ok {
-				json.Unmarshal(v, &u.Available)
-			}
-		}
-		for _, key := range []string{"target", "latest_version", "latestVersion"} {
-			if v, ok := obj[key]; ok {
-				json.Unmarshal(v, &u.Target)
-			}
-		}
-		for _, key := range []string{"type", "update_type"} {
-			if v, ok := obj[key]; ok {
-				json.Unmarshal(v, &u.Type)
-			}
-		}
-		if v, ok := obj["status"]; ok {
-			var s string
-			if json.Unmarshal(v, &s) == nil {
-				u.Available = u.Available || strings.Contains(strings.ToLower(s), "update")
-			}
-		}
-		updates[name] = u
+	default:
+		return nil, errors.New("unexpected Cup images type")
 	}
 	return updates, nil
 }
+
 func update() error {
 	client := http.Client{Timeout: 20 * time.Second}
 	resp, e := client.Get(cfg.CupURL)
@@ -306,7 +322,9 @@ func list(upgradable bool) error {
 			u, ok := cache.Updates[svc.Image]
 			status := "unknown"
 			if ok {
-				if u.Available {
+				if u.Unknown {
+					status = "unknown"
+				} else if u.Available {
 					status = "upgradable"
 				} else {
 					status = "current"
@@ -362,7 +380,24 @@ func upgrade(args []string) error {
 	dry := f.Bool("dry-run", false, "preview")
 	yes := f.Bool("yes", false, "confirm")
 	target := f.String("to", "", "verified target image for a single-service project")
-	if e := f.Parse(args); e != nil {
+	// Standard Go flags stop at the first positional argument. Accept the
+	// apt-style spelling `whale upgrade kept --dry-run` as documented.
+	parsed := make([]string, 0, len(args))
+	positionals := make([]string, 0, 1)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--to" || args[i] == "-to" {
+			if i+1 == len(args) {
+				return errors.New("--to requires an image reference")
+			}
+			parsed = append(parsed, args[i], args[i+1])
+			i++
+		} else if strings.HasPrefix(args[i], "-") {
+			parsed = append(parsed, args[i])
+		} else {
+			positionals = append(positionals, args[i])
+		}
+	}
+	if e := f.Parse(append(parsed, positionals...)); e != nil {
 		return e
 	}
 	ps, e := projects()
@@ -411,12 +446,22 @@ func upgrade(args []string) error {
 			return fmt.Errorf("%s: multiple services require explicit separate upgrades (not supported in v0.1)", p.Name)
 		}
 		svc := affected[0]
+		if f.NArg() == 0 && cache.Updates[svc.Image].Type == "major" {
+			fmt.Fprintf(stdout, "Skipping %s/%s: major upgrade requires an explicit project selection.\n", p.Name, svc.Name)
+			continue
+		}
 		next := *target
 		if next == "" {
-			if isMutable(svc.Image) {
+			u := cache.Updates[svc.Image]
+			if u.Target != "" {
+				if !validTag(u.Target) {
+					return fmt.Errorf("Cup supplied invalid target tag %q", u.Target)
+				}
+				next = repository(svc.Image) + ":" + u.Target
+			} else if isMutable(svc.Image) {
 				next = svc.Image
 			} else {
-				fmt.Fprintf(stdout, "Skipping %s/%s: Cup reports update but no verified target. Use --to IMAGE.\n", p.Name, svc.Name)
+				fmt.Fprintf(stdout, "Skipping %s/%s: Cup reports update but no target tag. Use --to IMAGE.\n", p.Name, svc.Name)
 				continue
 			}
 		}
@@ -446,6 +491,18 @@ func upgrade(args []string) error {
 		}
 	}
 	return nil
+}
+func validTag(tag string) bool {
+	if len(tag) == 0 || len(tag) > 128 {
+		return false
+	}
+	for i, r := range tag {
+		ok := r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '_' || (i > 0 && (r == '.' || r == '-'))
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 func repository(img string) string {
 	if i := strings.Index(img, "@"); i >= 0 {
