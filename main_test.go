@@ -169,3 +169,13 @@ func TestCupRejectsRemoteAgent(t *testing.T) {
 		t.Fatal("accepted remote agent result")
 	}
 }
+func TestPatchImageIgnoresNestedKeys(t *testing.T) {
+	source := "services:\n  app:\n    environment:\n      image: not-an-image\n    image: ghcr.io/example/app:1\n"
+	out, err := patchImage(source, "app", "ghcr.io/example/app:1", "ghcr.io/example/app:2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "image: not-an-image") || !strings.Contains(out, "image: ghcr.io/example/app:2") {
+		t.Fatal(out)
+	}
+}
