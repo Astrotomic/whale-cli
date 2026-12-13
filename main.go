@@ -221,7 +221,8 @@ func cupUpdate(r io.Reader) (map[string]Update, error) {
 	switch doc.Images[0] {
 	case '[':
 		var images []struct {
-			Reference string `json:"reference"`
+			Reference string  `json:"reference"`
+			Server    *string `json:"server"`
 			Result    struct {
 				HasUpdate *bool `json:"has_update"`
 				Info      struct {
@@ -235,6 +236,9 @@ func cupUpdate(r io.Reader) (map[string]Update, error) {
 			return nil, err
 		}
 		for _, image := range images {
+			if image.Server != nil && *image.Server != "" {
+				return nil, fmt.Errorf("Cup reports remote agent %q; Whale requires a local-only Cup endpoint", *image.Server)
+			}
 			if image.Reference == "" {
 				return nil, errors.New("Cup image missing reference")
 			}

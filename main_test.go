@@ -163,3 +163,9 @@ func TestUpgradeDryRunWithTrailingFlag(t *testing.T) {
 		t.Fatal("dry-run changed compose")
 	}
 }
+func TestCupRejectsRemoteAgent(t *testing.T) {
+	_, err := cupUpdate(strings.NewReader(`{"images":[{"reference":"postgres:15","server":"remote1","result":{"has_update":true,"info":{"type":"version","new_tag":"16"}}}]}`))
+	if err == nil {
+		t.Fatal("accepted remote agent result")
+	}
+}
