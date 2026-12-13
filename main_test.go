@@ -210,16 +210,12 @@ func TestLocalImageConfig(t *testing.T) {
 		t.Fatal("local matching")
 	}
 }
-
 func TestCleanupReadablePreview(t *testing.T) {
 	var out strings.Builder
-	printCleanupImages(&out, []cleanupImage{
-		{ID: "sha256:1234567890123456", RepoTags: []string{"repo:v1", "repo:old"}, Size: 1500000000},
-		{ID: "sha256:abcdef1234567890", Size: 500000000},
-	})
+	printCleanupImages(&out, []cleanupImage{{ID: "sha256:1234567890123456", RepoTags: []string{"repo:v1", "repo:old"}, Size: 1500000000}, {ID: "sha256:abcdef1234567890", Size: 500000000}})
 	for _, want := range []string{"repo:old, repo:v1", "<dangling>", "123456789012", "2 unused images", "2.00 GB", "shared layers"} {
 		if !strings.Contains(out.String(), want) {
-			t.Errorf("missing %q in %s", want, out.String())
+			t.Errorf("missing %q", want)
 		}
 	}
 }

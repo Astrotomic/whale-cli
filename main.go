@@ -28,9 +28,11 @@ type Config struct {
 	LocalImages []string `json:"local_images"`
 }
 type Service struct {
-	Name  string `json:"name"`
-	Image string `json:"image"`
-	Local bool   `json:"local,omitempty"`
+	Name         string            `json:"name"`
+	Image        string            `json:"image"`
+	Local        bool              `json:"local,omitempty"`
+	Dockerfile   string            `json:"dockerfile,omitempty"`
+	Dependencies []BuildDependency `json:"dependencies,omitempty"`
 }
 type Project struct {
 	Name     string    `json:"name"`
@@ -45,8 +47,9 @@ type Update struct {
 	Unknown   bool   `json:"unknown,omitempty"`
 }
 type Cache struct {
-	CheckedAt time.Time         `json:"checked_at"`
-	Updates   map[string]Update `json:"updates"`
+	CheckedAt    time.Time         `json:"checked_at"`
+	Updates      map[string]Update `json:"updates"`
+	BuildUpdates map[string]Update `json:"build_updates,omitempty"`
 }
 type State struct {
 	Held map[string]bool `json:"held"`
@@ -157,8 +160,26 @@ func composeProject(dir string) (Project, error) {
 		p.Name = raw.Name
 	}
 	for name, v := range raw.Services {
-		if v.Image != "" {
-			p.Services = append(p.Services, Service{Name: name, Image: v.Image, Local: (len(v.Build) > 0 && string(v.Build) != "null") || localImage(v.Image)})
+		if v.Image != "" || (len(v.Build) > 0 && string(v.Build) != "null") {
+			image := v.Image
+			if image == "" {
+				image = p.Name + "-" + name
+			}
+			svc := Service{Name: name, Image: image, Local: (len(v.Build) > 0 && string(v.Build) != "null") || localImage(v.Image)}
+			if len(v.Build) > 0 && string(v.Build) != "null" {
+				path, err := composeDockerfile(dir, v.Build)
+				if err != nil {
+					return p, fmt.Errorf("%s/%s: %w", p.Name, name, err)
+				}
+				svc.Dockerfile = path
+				if path != "" {
+					svc.Dependencies, err = dockerfileDependencies(path)
+					if err != nil {
+						return p, fmt.Errorf("%s/%s: %w", p.Name, name, err)
+					}
+				}
+			}
+			p.Services = append(p.Services, svc)
 		}
 	}
 	sort.Slice(p.Services, func(i, j int) bool { return p.Services[i].Name < p.Services[j].Name })
@@ -214,8 +235,15 @@ func loadState() (State, error) {
 	return s, e
 }
 func loadCache() (Cache, error) {
-	c := Cache{Updates: map[string]Update{}}
-	return c, readJSON(cachePath(), &c)
+	c := Cache{Updates: map[string]Update{}, BuildUpdates: map[string]Update{}}
+	err := readJSON(cachePath(), &c)
+	if c.Updates == nil {
+		c.Updates = map[string]Update{}
+	}
+	if c.BuildUpdates == nil {
+		c.BuildUpdates = map[string]Update{}
+	}
+	return c, err
 }
 
 // cupUpdate accepts the detailed Cup v3 server response. Unknown results must not
@@ -357,7 +385,12 @@ func update() error {
 		return e
 	}
 
-	if e = writeJSON(cachePath(), Cache{CheckedAt: time.Now(), Updates: m}); e != nil {
+	ps, err := projects()
+	if err != nil {
+		return err
+	}
+	buildUpdates := checkBuildUpdates(ps)
+	if e = writeJSON(cachePath(), Cache{CheckedAt: time.Now(), Updates: m, BuildUpdates: buildUpdates}); e != nil {
 		return e
 	}
 	n := 0
@@ -366,16 +399,14 @@ func update() error {
 			n++
 		}
 	}
-	ps, err := projects()
-	if err != nil {
-		return err
-	}
 	state, err := loadState()
 	if err != nil {
 		return err
 	}
 	services, projects, images := updateCounts(ps, state, m)
 	fmt.Fprintf(stdout, "Checked %d images; %d registry updates (Cup).\n%d upgradable services across %d projects (%d unique images).\n", len(m), n, services, projects, images)
+	buildCount, buildProjects := buildUpdateCounts(ps, state, buildUpdates)
+	fmt.Fprintf(stdout, "Checked %d Dockerfile image references; %d build dependency updates across %d projects.\n", len(buildUpdates), buildCount, buildProjects)
 	return nil
 }
 func updateCounts(ps []Project, state State, m map[string]Update) (int, int, int) {
@@ -472,14 +503,14 @@ func list(upgradable bool, verbose ...bool) error {
 			if s.Held[p.Name] {
 				status = "held"
 			}
-			if upgradable && (svc.Local || !u.Available || s.Held[p.Name]) {
-				continue
+			if !upgradable || (!svc.Local && u.Available && !s.Held[p.Name]) {
+				current := imageTag(svc.Image)
+				if len(verbose) > 0 && verbose[0] {
+					current = svc.Image
+				}
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", p.Name, svc.Name, current, available, coloredStatus(status))
 			}
-			current := imageTag(svc.Image)
-			if len(verbose) > 0 && verbose[0] {
-				current = svc.Image
-			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", p.Name, svc.Name, current, available, coloredStatus(status))
+			writeBuildDependencies(w, p, svc, cache, upgradable, len(verbose) > 0 && verbose[0], s.Held[p.Name])
 		}
 	}
 	return w.Flush()
@@ -587,12 +618,75 @@ func upgrade(args []string) error {
 				affected = append(affected, v)
 			}
 		}
-		if len(affected) == 0 {
+		buildAffected := []Service{}
+		for _, v := range p.Services {
+			if len(uniqueUpdatedDependencies(v, cache)) > 0 {
+				buildAffected = append(buildAffected, v)
+			}
+		}
+		if len(affected) == 0 && len(buildAffected) == 0 {
 			continue
 		}
-		if len(affected) > 1 {
+		if len(affected)+len(buildAffected) > 1 {
 			skipped++
 			fmt.Fprintf(stdout, "Skipping %s: multiple affected services require manual upgrade.\n", p.Name)
+			continue
+		}
+		if len(buildAffected) == 1 {
+			if *target != "" {
+				return errors.New("--to is not supported for Dockerfile dependencies")
+			}
+			svc := buildAffected[0]
+			deps := uniqueUpdatedDependencies(svc, cache)
+			if f.NArg() == 0 {
+				major := false
+				for _, dep := range deps {
+					if cache.BuildUpdates[dep.Image].Type == "major" {
+						major = true
+					}
+				}
+				if major {
+					skipped++
+					fmt.Fprintf(stdout, "Skipping %s/%s: major Dockerfile upgrade requires explicit project selection.\n", p.Name, svc.Name)
+					continue
+				}
+			}
+			planned++
+			for _, dep := range deps {
+				u := cache.BuildUpdates[dep.Image]
+				oldLabel, newLabel := imageTag(dep.Image), u.Target
+				if *verbose {
+					oldLabel = dep.Image
+					newLabel = repository(dep.Image) + ":" + u.Target
+				}
+				fmt.Fprintf(stdout, "Build upgrade %s/%s [%s]: %s -> %s\n", p.Name, svc.Name, dep.Kind, oldLabel, newLabel)
+			}
+			if *dry {
+				continue
+			}
+			if !*yes {
+				fmt.Fprint(stdout, "Proceed with rebuild? [y/N] ")
+				answer, _ := reader.ReadString('\n')
+				if strings.ToLower(strings.TrimSpace(answer)) != "y" {
+					skipped++
+					fmt.Fprintln(stdout, "Skipped")
+					continue
+				}
+			}
+			if e = performBuild(p, svc, deps, cache.BuildUpdates); e != nil {
+				return e
+			}
+			completed++
+			for _, dep := range deps {
+				u := cache.BuildUpdates[dep.Image]
+				next := repository(dep.Image) + ":" + u.Target
+				if _, exists := cache.BuildUpdates[next]; !exists {
+					cache.BuildUpdates[next] = Update{Image: next}
+				}
+			}
+			if e = writeJSON(cachePath(), cache); e != nil {
+				return fmt.Errorf("rebuild succeeded but cache write failed: %w", e)
+			}
 			continue
 		}
 		svc := affected[0]
@@ -899,74 +993,6 @@ func cleanupCandidates() ([]string, error) {
 	sort.Strings(out)
 	return out, nil
 }
-// Inspect metadata for the exact candidates without changing cleanup eligibility.
-type cleanupImage struct {
-	ID string
-	RepoTags []string
-	Size int64
-}
-
-func cleanupSize(n int64) string {
-	if n >= 1000000000 {
-		return fmt.Sprintf("%.2f GB", float64(n)/1000000000)
-	}
-	if n >= 1000000 {
-		return fmt.Sprintf("%.2f MB", float64(n)/1000000)
-	}
-	if n >= 1000 {
-		return fmt.Sprintf("%.2f KB", float64(n)/1000)
-	}
-	return fmt.Sprintf("%d B", n)
-}
-
-func printCleanupImages(w io.Writer, images []cleanupImage) {
-	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "IMAGE\tSIZE\tIMAGE ID")
-	var total int64
-	for _, image := range images {
-		tags := append([]string(nil), image.RepoTags...)
-		sort.Strings(tags)
-		name := strings.Join(tags, ", ")
-		if name == "" || name == "<none>:<none>" {
-			name = "<dangling>"
-		}
-		id := strings.TrimPrefix(image.ID, "sha256:")
-		if len(id) > 12 {
-			id = id[:12]
-		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", name, cleanupSize(image.Size), id)
-		total += image.Size
-	}
-	tw.Flush()
-	fmt.Fprintf(w, "%d unused images eligible for removal.\n", len(images))
-	fmt.Fprintf(w, "Total image size: %s (actual reclaimed space may be lower due to shared layers).\n", cleanupSize(total))
-}
-
-func cleanupDetails(ids []string) ([]cleanupImage, error) {
-	var images []cleanupImage
-	for _, id := range ids {
-		b, err := command("", "docker", "image", "inspect", id)
-		if err != nil {
-			return nil, fmt.Errorf("inspect cleanup candidate %s: %w", id, err)
-		}
-		var result []cleanupImage
-		if err := json.Unmarshal(b, &result); err != nil {
-			return nil, err
-		}
-		if len(result) != 1 || result[0].ID != id || result[0].Size < 0 {
-			return nil, fmt.Errorf("invalid metadata for cleanup candidate %s", id)
-		}
-		images = append(images, result[0])
-	}
-	sort.Slice(images, func(i, j int) bool {
-		if images[i].Size != images[j].Size {
-			return images[i].Size > images[j].Size
-		}
-		return images[i].ID < images[j].ID
-	})
-	return images, nil
-}
-
 func autoremove(args []string) error {
 	f := flag.NewFlagSet("autoremove", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
