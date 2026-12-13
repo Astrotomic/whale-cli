@@ -179,3 +179,18 @@ func TestPatchImageIgnoresNestedKeys(t *testing.T) {
 		t.Fatal(out)
 	}
 }
+
+func TestCupMandarineFixture(t *testing.T) {
+	f, e := os.Open("testdata/cup-3.6.json")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer f.Close()
+	u, e := cupUpdate(f)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(u) != 30 || u["dangahagan/shelf:0.116.0"].Target != "0.127.4" || u["lscr.io/linuxserver/ombi:4.53.10"].Type != "digest" || !u["example-local:0.2-dev"].Unknown {
+		t.Fatal(u)
+	}
+}

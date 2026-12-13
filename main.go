@@ -13,7 +13,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"text/tabwriter"
 	"time"
 )
 
@@ -27,6 +29,7 @@ type Config struct {
 type Service struct {
 	Name  string `json:"name"`
 	Image string `json:"image"`
+	Local bool   `json:"local,omitempty"`
 }
 type Project struct {
 	Name     string    `json:"name"`
@@ -67,7 +70,7 @@ func execute(dir string, args ...string) error {
 }
 func homePath(path string) string { h, _ := os.UserHomeDir(); return filepath.Join(h, path) }
 func defaults() Config {
-	return Config{ProjectsDir: homePath("projects"), CupURL: "http://127.0.0.1:8000/api/v3/json", StateDir: homePath(".local/state/whale")}
+	return Config{ProjectsDir: homePath("projects"), StateDir: homePath(".local/state/whale")}
 }
 func configPath() string {
 	if v := os.Getenv("WHALE_CONFIG"); v != "" {
@@ -94,8 +97,8 @@ func loadConfig() error {
 	if v := os.Getenv("WHALE_STATE_DIR"); v != "" {
 		cfg.StateDir = v
 	}
-	if cfg.ProjectsDir == "" || cfg.StateDir == "" || cfg.CupURL == "" {
-		return errors.New("configuration paths and Cup URL must not be empty")
+	if cfg.ProjectsDir == "" || cfg.StateDir == "" {
+		return errors.New("configuration paths must not be empty")
 	}
 	return nil
 }
@@ -142,7 +145,8 @@ func composeProject(dir string) (Project, error) {
 	var raw struct {
 		Name     string `json:"name"`
 		Services map[string]struct {
-			Image string `json:"image"`
+			Image string          `json:"image"`
+			Build json.RawMessage `json:"build"`
 		} `json:"services"`
 	}
 	if e = json.Unmarshal(b, &raw); e != nil {
@@ -153,7 +157,7 @@ func composeProject(dir string) (Project, error) {
 	}
 	for name, v := range raw.Services {
 		if v.Image != "" {
-			p.Services = append(p.Services, Service{name, v.Image})
+			p.Services = append(p.Services, Service{Name: name, Image: v.Image, Local: len(v.Build) > 0 && string(v.Build) != "null"})
 		}
 	}
 	sort.Slice(p.Services, func(i, j int) bool { return p.Services[i].Name < p.Services[j].Name })
@@ -276,20 +280,74 @@ func cupUpdate(r io.Reader) (map[string]Update, error) {
 	return updates, nil
 }
 
+func cupHost() (string, error) {
+	if os.Getenv("DOCKER_CONTEXT") == "" && os.Getenv("DOCKER_HOST") != "" {
+		return os.Getenv("DOCKER_HOST"), nil
+	}
+	b, e := command("", "docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+	if e == nil && strings.TrimSpace(string(b)) != "" {
+		host := strings.TrimSpace(string(b))
+		if host != "unix:///var/run/docker.sock" || os.Getenv("DOCKER_CONTEXT") != "" {
+			return host, nil
+		}
+		if _, e := os.Stat("/var/run/docker.sock"); e == nil {
+			return host, nil
+		}
+	}
+	if os.Getenv("DOCKER_CONTEXT") == "" && os.Getuid() > 0 {
+		path := filepath.Join("/run/user", strconv.Itoa(os.Getuid()), "docker.sock")
+		if info, e := os.Stat(path); e == nil && info.Mode()&os.ModeSocket != 0 {
+			return "unix://" + path, nil
+		}
+	}
+	if e != nil {
+		return "", fmt.Errorf("resolve Docker context: %w", e)
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+func nativeCup() ([]byte, error) {
+	host, e := cupHost()
+	if e != nil {
+		return nil, e
+	}
+	if !strings.HasPrefix(host, "unix://") && !strings.HasPrefix(host, "npipe://") {
+		return nil, errors.New("native Cup requires a local Docker socket")
+	}
+	c := exec.Command("cup", "check", "--raw")
+	for _, v := range os.Environ() {
+		if !strings.HasPrefix(v, "DOCKER_HOST=") && !strings.HasPrefix(v, "DOCKER_CONTEXT=") {
+			c.Env = append(c.Env, v)
+		}
+	}
+	c.Env = append(c.Env, "DOCKER_HOST="+host)
+	c.Stderr = os.Stderr
+	return c.Output()
+}
 func update() error {
-	client := http.Client{Timeout: 20 * time.Second}
-	resp, e := client.Get(cfg.CupURL)
+	var m map[string]Update
+	var e error
+	if cfg.CupURL == "" {
+		b, err := nativeCup()
+		if err != nil {
+			return fmt.Errorf("cup check --raw: %w", err)
+		}
+		m, e = cupUpdate(bytes.NewReader(b))
+	} else {
+		client := http.Client{Timeout: 20 * time.Second}
+		resp, err := client.Get(cfg.CupURL)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return fmt.Errorf("Cup returned HTTP %d", resp.StatusCode)
+		}
+		m, e = cupUpdate(resp.Body)
+	}
 	if e != nil {
 		return e
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("Cup returned HTTP %d", resp.StatusCode)
-	}
-	m, e := cupUpdate(resp.Body)
-	if e != nil {
-		return e
-	}
+
 	if e = writeJSON(cachePath(), Cache{CheckedAt: time.Now(), Updates: m}); e != nil {
 		return e
 	}
@@ -310,7 +368,36 @@ func getProject(ps []Project, name string) (Project, error) {
 	}
 	return Project{}, fmt.Errorf("project %q not found", name)
 }
-func list(upgradable bool) error {
+func imageTag(image string) string {
+	if strings.Contains(image, "@") {
+		return image[strings.Index(image, "@")+1:]
+	}
+	if i := strings.LastIndex(image, ":"); i > strings.LastIndex(image, "/") {
+		return image[i+1:]
+	}
+	return "latest"
+}
+func coloredStatus(status string) string {
+	f, ok := stdout.(*os.File)
+	if !ok || os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return status
+	}
+	info, e := f.Stat()
+	if e != nil || info.Mode()&os.ModeCharDevice == 0 {
+		return status
+	}
+	color := "33"
+	switch status {
+	case "current":
+		color = "32"
+	case "major":
+		color = "31"
+	case "unknown", "local", "held":
+		color = "90"
+	}
+	return "\xff\x1b[" + color + "m\xff" + status + "\xff\x1b[0m\xff"
+}
+func list(upgradable bool, verbose ...bool) error {
 	ps, e := projects()
 	if e != nil {
 		return e
@@ -319,31 +406,48 @@ func list(upgradable bool) error {
 	if e != nil {
 		return e
 	}
-	cache, _ := loadCache()
-	fmt.Fprintln(stdout, "PROJECT\tSERVICE\tIMAGE\tSTATUS")
+	cache, e := loadCache()
+	if e != nil && !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
+	w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', tabwriter.StripEscape)
+	fmt.Fprintln(w, "PROJECT\tSERVICE\tCURRENT\tAVAILABLE\tSTATUS")
 	for _, p := range ps {
 		for _, svc := range p.Services {
 			u, ok := cache.Updates[svc.Image]
-			status := "unknown"
-			if ok {
-				if u.Unknown {
-					status = "unknown"
-				} else if u.Available {
-					status = "upgradable"
-				} else {
-					status = "current"
+			status, available := "unknown", "-"
+			if svc.Local {
+				status = "local"
+			} else if ok && !u.Unknown {
+				status = "current"
+				if u.Available {
+					status = u.Type
+					if status == "" {
+						status = "update"
+					}
+					available = u.Target
+					if u.Type == "digest" {
+						available = imageTag(svc.Image)
+					}
+					if available == "" {
+						available = "?"
+					}
 				}
 			}
 			if s.Held[p.Name] {
 				status = "held"
 			}
-			if upgradable && (!ok || !u.Available) {
+			if upgradable && (svc.Local || !u.Available || s.Held[p.Name]) {
 				continue
 			}
-			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", p.Name, svc.Name, svc.Image, status)
+			current := imageTag(svc.Image)
+			if len(verbose) > 0 && verbose[0] {
+				current = svc.Image
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", p.Name, svc.Name, current, available, coloredStatus(status))
 		}
 	}
-	return nil
+	return w.Flush()
 }
 func setHold(name string, held bool) error {
 	ps, e := projects()
@@ -439,7 +543,7 @@ func upgrade(args []string) error {
 		}
 		var affected []Service
 		for _, v := range p.Services {
-			if u, ok := cache.Updates[v.Image]; ok && u.Available {
+			if u, ok := cache.Updates[v.Image]; ok && u.Available && !v.Local {
 				affected = append(affected, v)
 			}
 		}
@@ -447,7 +551,8 @@ func upgrade(args []string) error {
 			continue
 		}
 		if len(affected) > 1 {
-			return fmt.Errorf("%s: multiple services require explicit separate upgrades (not supported in v0.1)", p.Name)
+			fmt.Fprintf(stdout, "Skipping %s: multiple affected services require manual upgrade.\n", p.Name)
+			continue
 		}
 		svc := affected[0]
 		if f.NArg() == 0 && cache.Updates[svc.Image].Type == "major" {
@@ -462,7 +567,7 @@ func upgrade(args []string) error {
 					return fmt.Errorf("Cup supplied invalid target tag %q", u.Target)
 				}
 				next = repository(svc.Image) + ":" + u.Target
-			} else if isMutable(svc.Image) {
+			} else if !strings.Contains(svc.Image, "@") && (u.Type == "digest" || isMutable(svc.Image)) {
 				next = svc.Image
 			} else {
 				fmt.Fprintf(stdout, "Skipping %s/%s: Cup reports update but no target tag. Use --to IMAGE.\n", p.Name, svc.Name)
@@ -640,6 +745,11 @@ func autoremove(args []string) error {
 	if f.NArg() != 0 {
 		return errors.New("autoremove takes no arguments")
 	}
+	if entries, e := os.ReadDir(filepath.Join(cfg.StateDir, "rollback")); e == nil && len(entries) > 0 {
+		return errors.New("cleanup blocked: rollback backups exist; image retention is not yet tracked")
+	} else if e != nil && !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
 	fmt.Fprintln(stdout, "Conservative cleanup: only dangling images. Tagged unused images and volumes are preserved.")
 	if *dry {
 		return nil
@@ -675,7 +785,16 @@ func main() {
 	case "update":
 		err = update()
 	case "list":
-		err = list(len(os.Args) > 2 && os.Args[2] == "--upgradable")
+		f := flag.NewFlagSet("list", flag.ContinueOnError)
+		up := f.Bool("upgradable", false, "updates only")
+		verbose := f.Bool("verbose", false, "full image references")
+		if err = f.Parse(os.Args[2:]); err == nil {
+			if f.NArg() != 0 {
+				err = errors.New("unexpected list arguments")
+			} else {
+				err = list(*up, *verbose)
+			}
+		}
 	case "hold", "unhold":
 		if len(os.Args) != 3 {
 			err = errors.New("expected project name")
@@ -697,5 +816,5 @@ func main() {
 	}
 }
 func usage() {
-	fmt.Fprint(stdout, "Whale — Docker Compose package manager\n\nCommands:\n  update                 Read Cup update API and cache results\n  list [--upgradable]    List Compose services and update status\n  upgrade [project] [--dry-run] [--yes] [--to IMAGE]\n  hold PROJECT           Prevent project upgrades\n  unhold PROJECT         Allow project upgrades\n  autoremove [--dry-run] [--yes]\n  version\n\nConfiguration: ~/.config/whale/config.json\n")
+	fmt.Fprint(stdout, "Whale — Docker Compose package manager\n\nCommands:\n  update                 Run Cup and cache results\n  list [--upgradable] [--verbose]    List Compose services and update status\n  upgrade [project] [--dry-run] [--yes] [--to IMAGE]\n  hold PROJECT           Prevent project upgrades\n  unhold PROJECT         Allow project upgrades\n  autoremove [--dry-run] [--yes]\n  version\n\nConfiguration: ~/.config/whale/config.json\n")
 }
