@@ -9,7 +9,7 @@ import (
 )
 
 func TestCupBoolean(t *testing.T) {
-	updates, err := cupUpdate(strings.NewReader(`{"images":{"a:1":false,"b:1":true}}`))
+	updates, err := cupUpdate(strings.NewReader(`{"images":{"a:1":true,"b:1":false}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -18,14 +18,15 @@ func TestCupBoolean(t *testing.T) {
 	}
 }
 func TestCupStructured(t *testing.T) {
-	updates, err := cupUpdate(strings.NewReader(`{"images":{"a:1":{"update_available":true,"latest_version":"2"}}}`))
+	updates, err := cupUpdate(strings.NewReader(`{"images":[{"reference":"ghcr.io/a/b:1.0","result":{"has_update":true,"info":{"type":"version","new_tag":"1.1","version_update_type":"minor"}}},{"reference":"postgres:15","result":{"has_update":false,"info":{}}},{"reference":"unknown:1","result":{"has_update":null,"info":{}}}]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !updates["a:1"].Available || updates["a:1"].Target != "2" {
+	if !updates["ghcr.io/a/b:1.0"].Available || updates["ghcr.io/a/b:1.0"].Target != "1.1" || updates["postgres:15"].Available || updates["unknown:1"].Available {
 		t.Fatal(updates)
 	}
 }
+
 func TestCupMalformed(t *testing.T) {
 	for _, s := range []string{`{}`, `{"images":{"x":123}}`, `bad`} {
 		if _, err := cupUpdate(strings.NewReader(s)); err == nil {
@@ -107,5 +108,58 @@ func TestDefaultEnvOverrides(t *testing.T) {
 	}
 	if cfg.ProjectsDir != "/tmp/special-projects" {
 		t.Fatal(cfg.ProjectsDir)
+	}
+}
+
+func TestValidTag(t *testing.T) {
+	for _, tag := range []string{"1.2.3", "v1.2.3", "1.0-rc.1", "stable"} {
+		if !validTag(tag) {
+			t.Fatal(tag)
+		}
+	}
+	for _, tag := range []string{"", "@sha256:a", "x/y", ":evil", "bad tag"} {
+		if validTag(tag) {
+			t.Fatal(tag)
+		}
+	}
+}
+func TestCupUnknown(t *testing.T) {
+	updates, err := cupUpdate(strings.NewReader(`{"images":[{"reference":"unknown:1","result":{"has_update":null,"info":{}}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updates["unknown:1"].Unknown {
+		t.Fatal(updates)
+	}
+}
+
+func TestUpgradeDryRunWithTrailingFlag(t *testing.T) {
+	root := t.TempDir()
+	projectDir := filepath.Join(root, "kept")
+	if err := os.MkdirAll(projectDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projectDir, "compose.yml"), []byte("services:\n  app:\n    image: ghcr.io/example/app:1.0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldCommand, oldOutput, oldConfig := command, stdout, cfg
+	defer func() { command, stdout, cfg = oldCommand, oldOutput, oldConfig }()
+	command = func(_ string, args ...string) ([]byte, error) {
+		return []byte(`{"name":"kept","services":{"app":{"image":"ghcr.io/example/app:1.0"}}}`), nil
+	}
+	cfg = Config{ProjectsDir: root, StateDir: filepath.Join(root, "state")}
+	if err := writeJSON(cachePath(), Cache{Updates: map[string]Update{"ghcr.io/example/app:1.0": {Image: "ghcr.io/example/app:1.0", Available: true, Target: "1.1", Type: "minor"}}}); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	stdout = &output
+	if err := upgrade([]string{"kept", "--dry-run"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "ghcr.io/example/app:1.0 -> ghcr.io/example/app:1.1") {
+		t.Fatal(output.String())
+	}
+	if b, _ := os.ReadFile(filepath.Join(projectDir, "compose.yml")); strings.Contains(string(b), "1.1") {
+		t.Fatal("dry-run changed compose")
 	}
 }
