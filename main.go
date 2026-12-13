@@ -525,6 +525,8 @@ func patchImage(compose, service, old, next string) (string, error) {
 	inServices := false
 	inService := false
 	serviceIndent := -1
+	rootServiceIndent := -1
+	propertyIndent := -1
 	found := 0
 	for i, line := range lines {
 		trim := strings.TrimSpace(line)
@@ -532,6 +534,8 @@ func patchImage(compose, service, old, next string) (string, error) {
 		if trim == "services:" && indent == 0 {
 			inServices = true
 			inService = false
+			rootServiceIndent = -1
+			propertyIndent = -1
 			continue
 		}
 		if inServices && indent == 0 && trim != "" && !strings.HasPrefix(trim, "#") {
@@ -541,9 +545,13 @@ func patchImage(compose, service, old, next string) (string, error) {
 		if !inServices {
 			continue
 		}
-		if strings.HasSuffix(trim, ":") && strings.TrimSuffix(trim, ":") == service && indent > 0 {
+		if rootServiceIndent == -1 && indent > 0 && trim != "" && !strings.HasPrefix(trim, "#") {
+			rootServiceIndent = indent
+		}
+		if strings.HasSuffix(trim, ":") && strings.TrimSuffix(trim, ":") == service && indent == rootServiceIndent {
 			inService = true
 			serviceIndent = indent
+			propertyIndent = -1
 			continue
 		}
 		if inService && trim != "" && indent <= serviceIndent && !strings.HasPrefix(trim, "#") {
@@ -552,7 +560,10 @@ func patchImage(compose, service, old, next string) (string, error) {
 		if !inService {
 			continue
 		}
-		if strings.HasPrefix(trim, "image:") {
+		if propertyIndent == -1 && indent > serviceIndent && trim != "" && !strings.HasPrefix(trim, "#") {
+			propertyIndent = indent
+		}
+		if indent == propertyIndent && strings.HasPrefix(trim, "image:") {
 			value := strings.TrimSpace(strings.TrimPrefix(trim, "image:"))
 			quote := ""
 			if len(value) >= 2 && ((value[0] == '\'' && value[len(value)-1] == '\'') || (value[0] == '"' && value[len(value)-1] == '"')) {
