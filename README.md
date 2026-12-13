@@ -4,7 +4,7 @@
 
 Whale discovers Compose projects, reads container update information from [Cup](https://github.com/sergi0g/cup), and performs deliberately controlled upgrades. It is a standalone Go CLI: no daemon, database, Docker socket proxy, or orchestration platform.
 
-> **v0.1.2 is an early, conservative implementation.** It reads Cup's detailed JSON (`/api/v3/json`) and uses its verified `new_tag` when present. Never assume a green container health check guarantees an application or database is compatible with a new image.
+> **v0.1.3 is an early, conservative implementation.** It reads Cup's detailed JSON (`/api/v3/json`) and uses its verified `new_tag` when present. Never assume a green container health check guarantees an application or database is compatible with a new image.
 
 ## Install
 
@@ -67,3 +67,6 @@ Whale saves a Compose backup before making changes and runs `docker compose conf
 CI validates pull requests and non-main branches. A push to `main` builds Linux, macOS and Windows binaries and publishes a GitHub release tagged with the `version` file, mirroring the build/release separation of [Astrotomic/emby-plugin-wikidata](https://github.com/Astrotomic/emby-plugin-wikidata). Releases are not overwritten; bump `version` to publish a new one.
 
 MIT licensed.
+
+
+`whale autoremove --dry-run` displays repository tags, image sizes, short IDs and total image size (not guaranteed reclaimed space). Candidates are sorted by size and protection rules are unchanged.
