@@ -22,9 +22,10 @@ import (
 var version = "dev"
 
 type Config struct {
-	ProjectsDir string `json:"projects_dir"`
-	CupURL      string `json:"cup_url"`
-	StateDir    string `json:"state_dir"`
+	ProjectsDir string   `json:"projects_dir"`
+	CupURL      string   `json:"cup_url"`
+	StateDir    string   `json:"state_dir"`
+	LocalImages []string `json:"local_images"`
 }
 type Service struct {
 	Name  string `json:"name"`
@@ -157,11 +158,19 @@ func composeProject(dir string) (Project, error) {
 	}
 	for name, v := range raw.Services {
 		if v.Image != "" {
-			p.Services = append(p.Services, Service{Name: name, Image: v.Image, Local: len(v.Build) > 0 && string(v.Build) != "null"})
+			p.Services = append(p.Services, Service{Name: name, Image: v.Image, Local: (len(v.Build) > 0 && string(v.Build) != "null") || localImage(v.Image)})
 		}
 	}
 	sort.Slice(p.Services, func(i, j int) bool { return p.Services[i].Name < p.Services[j].Name })
 	return p, nil
+}
+func localImage(image string) bool {
+	for _, ref := range cfg.LocalImages {
+		if ref == image || ref == repository(image) {
+			return true
+		}
+	}
+	return false
 }
 func projects() ([]Project, error) {
 	dirs, e := os.ReadDir(cfg.ProjectsDir)
@@ -357,8 +366,32 @@ func update() error {
 			n++
 		}
 	}
-	fmt.Fprintf(stdout, "Checked %d images; %d updates available (Cup).\n", len(m), n)
+	ps, err := projects()
+	if err != nil {
+		return err
+	}
+	state, err := loadState()
+	if err != nil {
+		return err
+	}
+	services, projects, images := updateCounts(ps, state, m)
+	fmt.Fprintf(stdout, "Checked %d images; %d registry updates (Cup).\n%d upgradable services across %d projects (%d unique images).\n", len(m), n, services, projects, images)
 	return nil
+}
+func updateCounts(ps []Project, state State, m map[string]Update) (int, int, int) {
+	n := 0
+	projects := map[string]bool{}
+	images := map[string]bool{}
+	for _, p := range ps {
+		for _, svc := range p.Services {
+			if !svc.Local && !state.Held[p.Name] && m[svc.Image].Available {
+				n++
+				projects[p.Name] = true
+				images[svc.Image] = true
+			}
+		}
+	}
+	return n, len(projects), len(images)
 }
 func getProject(ps []Project, name string) (Project, error) {
 	for _, p := range ps {
@@ -390,9 +423,9 @@ func coloredStatus(status string) string {
 	switch status {
 	case "current":
 		color = "32"
-	case "major":
+	case "major", "error":
 		color = "31"
-	case "unknown", "local", "held":
+	case "unchecked", "local", "held":
 		color = "90"
 	}
 	return "\xff\x1b[" + color + "m\xff" + status + "\xff\x1b[0m\xff"
@@ -415,10 +448,12 @@ func list(upgradable bool, verbose ...bool) error {
 	for _, p := range ps {
 		for _, svc := range p.Services {
 			u, ok := cache.Updates[svc.Image]
-			status, available := "unknown", "-"
+			status, available := "unchecked", "-"
 			if svc.Local {
 				status = "local"
-			} else if ok && !u.Unknown {
+			} else if ok && u.Unknown {
+				status = "error"
+			} else if ok {
 				status = "current"
 				if u.Available {
 					status = u.Type
@@ -487,6 +522,8 @@ func upgrade(args []string) error {
 	f.SetOutput(io.Discard)
 	dry := f.Bool("dry-run", false, "preview")
 	yes := f.Bool("yes", false, "confirm")
+	f.BoolVar(yes, "y", false, "confirm")
+	verbose := f.Bool("verbose", false, "full image references")
 	target := f.String("to", "", "verified target image for a single-service project")
 	// Standard Go flags stop at the first positional argument. Accept the
 	// apt-style spelling `whale upgrade kept --dry-run` as documented.
@@ -536,8 +573,11 @@ func upgrade(args []string) error {
 	if *target != "" && (len(chosen) != 1 || len(chosen[0].Services) != 1) {
 		return errors.New("--to requires one single-service project")
 	}
+	planned, skipped, completed := 0, 0, 0
+	reader := bufio.NewReader(stdin)
 	for _, p := range chosen {
 		if s.Held[p.Name] {
+			skipped++
 			fmt.Fprintf(stdout, "Skipping held project %s\n", p.Name)
 			continue
 		}
@@ -551,11 +591,13 @@ func upgrade(args []string) error {
 			continue
 		}
 		if len(affected) > 1 {
+			skipped++
 			fmt.Fprintf(stdout, "Skipping %s: multiple affected services require manual upgrade.\n", p.Name)
 			continue
 		}
 		svc := affected[0]
 		if f.NArg() == 0 && cache.Updates[svc.Image].Type == "major" {
+			skipped++
 			fmt.Fprintf(stdout, "Skipping %s/%s: major upgrade requires an explicit project selection.\n", p.Name, svc.Name)
 			continue
 		}
@@ -570,6 +612,7 @@ func upgrade(args []string) error {
 			} else if !strings.Contains(svc.Image, "@") && (u.Type == "digest" || isMutable(svc.Image)) {
 				next = svc.Image
 			} else {
+				skipped++
 				fmt.Fprintf(stdout, "Skipping %s/%s: Cup reports update but no target tag. Use --to IMAGE.\n", p.Name, svc.Name)
 				continue
 			}
@@ -582,15 +625,24 @@ func upgrade(args []string) error {
 				return fmt.Errorf("target image repository differs: %s vs %s", svc.Image, next)
 			}
 		}
-		fmt.Fprintf(stdout, "Upgrade %s/%s: %s -> %s\n", p.Name, svc.Name, svc.Image, next)
+		planned++
+		oldLabel, newLabel := imageTag(svc.Image), imageTag(next)
+		if *verbose {
+			oldLabel, newLabel = svc.Image, next
+		}
+		if next == svc.Image {
+			fmt.Fprintf(stdout, "Upgrade %s/%s: %s (digest refresh)\n", p.Name, svc.Name, oldLabel)
+		} else {
+			fmt.Fprintf(stdout, "Upgrade %s/%s: %s -> %s\n", p.Name, svc.Name, oldLabel, newLabel)
+		}
 		if *dry {
 			continue
 		}
 		if !*yes {
 			fmt.Fprint(stdout, "Proceed? [y/N] ")
-			reader := bufio.NewReader(stdin)
 			answer, _ := reader.ReadString('\n')
 			if strings.ToLower(strings.TrimSpace(answer)) != "y" {
+				skipped++
 				fmt.Fprintln(stdout, "Skipped")
 				continue
 			}
@@ -598,6 +650,33 @@ func upgrade(args []string) error {
 		if e = perform(p, svc, next); e != nil {
 			return e
 		}
+		completed++
+		// Keep shared old-image candidates intact; same-tag refreshes need per-service verification.
+		if next != svc.Image {
+			if _, exists := cache.Updates[next]; !exists {
+				cache.Updates[next] = Update{Image: next}
+			}
+		} else {
+			shared := false
+			for _, other := range ps {
+				for _, v := range other.Services {
+					if v.Image == svc.Image && (other.Name != p.Name || v.Name != svc.Name) {
+						shared = true
+					}
+				}
+			}
+			if !shared {
+				cache.Updates[next] = Update{Image: next}
+			}
+		}
+		if e = writeJSON(cachePath(), cache); e != nil {
+			return fmt.Errorf("upgrade succeeded but cache write failed: %w", e)
+		}
+	}
+	if *dry {
+		fmt.Fprintf(stdout, "%d to upgrade, %d skipped projects.\n", planned, skipped)
+	} else {
+		fmt.Fprintf(stdout, "%d upgraded, %d skipped.\n", completed, skipped)
 	}
 	return nil
 }
@@ -707,6 +786,13 @@ func perform(p Project, svc Service, target string) error {
 	if e = os.MkdirAll(filepath.Dir(backup), 0700); e != nil {
 		return e
 	}
+	oldID, e := imageID(svc.Image)
+	if e != nil {
+		return e
+	}
+	if e = os.WriteFile(backup+".image-id", []byte(oldID+"\n"), 0600); e != nil {
+		return e
+	}
 	if e = os.WriteFile(backup, original, 0600); e != nil {
 		return e
 	}
@@ -734,10 +820,90 @@ func perform(p Project, svc Service, target string) error {
 	fmt.Fprintf(stdout, "Upgraded %s/%s (config backup: %s)\n", p.Name, svc.Name, backup)
 	return nil
 }
+
+// Inspect exact image IDs, not tags, because mutable tags can move.
+func imageID(ref string) (string, error) {
+	b, e := command("", "docker", "image", "inspect", "--format", "{{.Id}}", ref)
+	if e != nil {
+		return "", fmt.Errorf("inspect %s: %w", ref, e)
+	}
+	id := strings.TrimSpace(string(b))
+	if !strings.HasPrefix(id, "sha256:") {
+		return "", fmt.Errorf("invalid image ID for %s", ref)
+	}
+	return id, nil
+}
+func cleanupCandidates() ([]string, error) {
+	protected := map[string]bool{}
+	ps, e := projects()
+	if e != nil {
+		return nil, e
+	}
+	for _, p := range ps {
+		for _, svc := range p.Services {
+			id, e := imageID(svc.Image)
+			if e != nil {
+				return nil, e
+			}
+			protected[id] = true
+		}
+	}
+	b, e := command("", "docker", "ps", "-aq")
+	if e != nil {
+		return nil, e
+	}
+	for _, c := range strings.Fields(string(b)) {
+		b, e := command("", "docker", "container", "inspect", "--format", "{{.Image}}", c)
+		if e != nil {
+			return nil, e
+		}
+		protected[strings.TrimSpace(string(b))] = true
+	}
+	root := filepath.Join(cfg.StateDir, "rollback")
+	e = filepath.WalkDir(root, func(path string, d os.DirEntry, e error) error {
+		if e != nil {
+			return e
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".compose.yml") {
+			return nil
+		}
+		b, e := os.ReadFile(path + ".image-id")
+		if e != nil {
+			return fmt.Errorf("cleanup blocked: legacy or incomplete rollback backup %s has no recorded image ID", path)
+		}
+		id := strings.TrimSpace(string(b))
+		if !strings.HasPrefix(id, "sha256:") {
+			return fmt.Errorf("invalid rollback image ID: %s", path)
+		}
+		protected[id] = true
+		return nil
+	})
+	if e != nil && !errors.Is(e, os.ErrNotExist) {
+		return nil, e
+	}
+	b, e = command("", "docker", "image", "ls", "--no-trunc", "--format", "{{.ID}}")
+	if e != nil {
+		return nil, e
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, id := range strings.Fields(string(b)) {
+		if !strings.HasPrefix(id, "sha256:") {
+			return nil, fmt.Errorf("invalid image ID %s", id)
+		}
+		if !protected[id] && !seen[id] {
+			out = append(out, id)
+			seen[id] = true
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
 func autoremove(args []string) error {
 	f := flag.NewFlagSet("autoremove", flag.ContinueOnError)
 	f.SetOutput(io.Discard)
 	yes := f.Bool("yes", false, "confirm")
+	f.BoolVar(yes, "y", false, "confirm")
 	dry := f.Bool("dry-run", false, "preview")
 	if e := f.Parse(args); e != nil {
 		return e
@@ -745,28 +911,39 @@ func autoremove(args []string) error {
 	if f.NArg() != 0 {
 		return errors.New("autoremove takes no arguments")
 	}
-	if entries, e := os.ReadDir(filepath.Join(cfg.StateDir, "rollback")); e == nil && len(entries) > 0 {
-		return errors.New("cleanup blocked: rollback backups exist; image retention is not yet tracked")
-	} else if e != nil && !errors.Is(e, os.ErrNotExist) {
+	ids, e := cleanupCandidates()
+	if e != nil {
 		return e
 	}
-	fmt.Fprintln(stdout, "Conservative cleanup: only dangling images. Tagged unused images and volumes are preserved.")
-	if *dry {
+	for _, id := range ids {
+		fmt.Fprintln(stdout, "Remove", id)
+	}
+	fmt.Fprintf(stdout, "%d unused images eligible for removal.\n", len(ids))
+	if *dry || len(ids) == 0 {
 		return nil
 	}
 	if !*yes {
-		fmt.Fprint(stdout, "Prune dangling images? [y/N] ")
-		reader := bufio.NewReader(stdin)
-		s, _ := reader.ReadString('\n')
+		fmt.Fprint(stdout, "Remove these images? [y/N] ")
+		s, _ := bufio.NewReader(stdin).ReadString('\n')
 		if strings.ToLower(strings.TrimSpace(s)) != "y" {
 			return nil
 		}
 	}
-	b, e := command("", "docker", "image", "prune", "-f")
+	fresh, e := cleanupCandidates()
 	if e != nil {
-		return fmt.Errorf("docker image prune: %w (%s)", e, bytes.TrimSpace(b))
+		return e
 	}
-	fmt.Fprint(stdout, string(b))
+	allowed := map[string]bool{}
+	for _, id := range fresh {
+		allowed[id] = true
+	}
+	for _, id := range ids {
+		if allowed[id] {
+			if e := execute("", "docker", "image", "rm", id); e != nil {
+				return e
+			}
+		}
+	}
 	return nil
 }
 func main() {

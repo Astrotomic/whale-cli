@@ -153,7 +153,7 @@ func TestUpgradeDryRunWithTrailingFlag(t *testing.T) {
 	}
 	var output strings.Builder
 	stdout = &output
-	if err := upgrade([]string{"kept", "--dry-run"}); err != nil {
+	if err := upgrade([]string{"kept", "--dry-run", "--verbose"}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(output.String(), "ghcr.io/example/app:1.0 -> ghcr.io/example/app:1.1") {
@@ -192,5 +192,21 @@ func TestCupMandarineFixture(t *testing.T) {
 	}
 	if len(u) != 30 || u["dangahagan/shelf:0.116.0"].Target != "0.127.4" || u["lscr.io/linuxserver/ombi:4.53.10"].Type != "digest" || !u["example-local:0.2-dev"].Unknown {
 		t.Fatal(u)
+	}
+}
+
+func TestUpdateCountsShared(t *testing.T) {
+	ps := []Project{{Name: "a", Services: []Service{{Image: "x:1"}}}, {Name: "b", Services: []Service{{Image: "x:1"}, {Image: "y:1", Local: true}}}}
+	n, p, i := updateCounts(ps, State{}, map[string]Update{"x:1": {Available: true}, "y:1": {Available: true}})
+	if n != 2 || p != 2 || i != 1 {
+		t.Fatal(n, p, i)
+	}
+}
+func TestLocalImageConfig(t *testing.T) {
+	old := cfg
+	defer func() { cfg = old }()
+	cfg.LocalImages = []string{"bambus-auth", "example:1"}
+	if !localImage("bambus-auth:0.2-dev") || !localImage("example:1") || localImage("example:2") {
+		t.Fatal("local matching")
 	}
 }
