@@ -1,0 +1,67 @@
+# Whale
+
+**An APT-inspired package manager for Docker Compose projects.**
+
+Whale discovers Compose projects, reads container update information from [Cup](https://github.com/sergi0g/cup), and performs deliberately controlled upgrades. It is a standalone Go CLI: no daemon, database, Docker socket proxy, or orchestration platform.
+
+> **v0.1 is an early, conservative implementation.** It does not automatically resolve immutable version tags. Never assume a green container health check guarantees an application or database is compatible with a new image.
+
+## Install
+
+Download the binary for your OS/architecture from the [latest release](https://github.com/Astrotomic/whale-cli/releases/latest), extract it, and put `whale` on your `PATH`. Or build with Go 1.23+: `go build -o whale .`.
+
+Run Whale as the **same Unix user as your Docker Compose projects**, with access to the appropriate Docker daemon (including rootless Docker). Never run it with `sudo docker` solely to bypass socket permissions.
+
+## Configuration
+
+Optional `~/.config/whale/config.json`:
+
+```json
+{
+  "projects_dir": "/home/containers/projects",
+  "cup_url": "http://127.0.0.1:8000/api/v3/json",
+  "state_dir": "/home/containers/.local/state/whale"
+}
+```
+
+Defaults are `~/projects`, Cup at `http://127.0.0.1:8000/api/v3/json`, and `~/.local/state/whale`. Environment overrides: `WHALE_CONFIG`, `WHALE_PROJECTS_DIR`, `WHALE_CUP_URL`, `WHALE_STATE_DIR`. Only immediate subdirectories containing `compose.yml` are discovered. Compose JSON output is used to identify services and images.
+
+The Cup URL must be a **trusted localhost or private endpoint**, not an arbitrary untrusted HTTP service. Cup's documented API can report which images need updating, but does not guarantee a precise replacement image/tag for every entry. Whale never guesses version tags.
+
+## Commands
+
+```sh
+whale update                  # refresh the Cup snapshot
+whale list                    # installed projects, images, Cup update status
+whale list --upgradable
+whale hold kept               # exclude this project from upgrades
+whale unhold kept
+whale upgrade kept --dry-run   # preview eligible image changes
+whale upgrade kept --to ghcr.io/example/kept:1.9.7
+whale upgrade kept --to ghcr.io/example/kept:1.9.7 --yes
+whale upgrade --yes           # only eligible single-service projects with mutable tags
+whale autoremove --dry-run
+whale autoremove              # prune dangling images only, with confirmation
+```
+
+For immutable tags, supply the **complete and independently verified** target image using `--to`. `--to` requires a single-service project, an update indicated by Cup, and the same image repository. Multiple-service projects are not automatically upgraded in v0.1. For `latest` and other recognized mutable tags Whale can pull the same tag and recreate the affected service without modifying Compose.
+
+Whale saves a Compose backup before making changes and runs `docker compose config -q`, `docker compose pull SERVICE`, and `docker compose up -d --wait --no-deps SERVICE`. `--wait` requires working Docker Compose health checks for meaningful readiness evaluation; services without health checks may only be considered running. The CLI currently **does not** verify your reverse proxy health endpoint or test application functionality.
+
+`hold` and `unhold` act on **whole projects**, not individual services. `autoremove` intentionally prunes only dangling images and never removes volumes or tagged images. Rollback history, image retention, safe schema/database migrations, and complete multi-service deployment support are future work.
+
+### Safety limitations
+
+- Compose file editing supports only one plain literal `image:` declaration under the chosen service. Interpolated images, YAML anchors, generated files, and advanced layouts are deliberately unsupported.
+- Backups are retained under `~/.local/state/whale/rollback/`; they are **configuration backups only**, not image, volume or database backups.
+- An error after an image pull or container recreation leaves the saved Compose backup for **manual recovery**. No automatic data rollback or downgrade is attempted.
+- A stale Cup snapshot is not a verified target version. Check release notes, database compatibility and a reliable external backup before upgrading stateful applications.
+- Project scanning assumes a trusted project directory and trusted Compose files. Executing `docker compose config` may resolve environment values; Whale does not display its raw JSON.
+
+## Development and releases
+
+`go test ./...`, `go vet ./...`, `go build ./...`.
+
+CI validates pull requests and non-main branches. A push to `main` builds Linux, macOS and Windows binaries and publishes a GitHub release tagged with the `version` file, mirroring the build/release separation of [Astrotomic/emby-plugin-wikidata](https://github.com/Astrotomic/emby-plugin-wikidata). Releases are not overwritten; bump `version` to publish a new one.
+
+MIT licensed.
