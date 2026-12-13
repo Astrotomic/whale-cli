@@ -46,9 +46,9 @@ jobs:
             if [ "$os" = windows ]; then filename="whale.exe"; fi
             GOOS="$os" GOARCH="$arch" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.version=$version" -o "dist/$filename" .
             if [ "$os" = windows ]; then
-              (cd dist && zip -q "whale_${version}_${os}_${arch}.zip" "$filename")
+              (cd dist && zip -q "whale_${os}_${arch}.zip" "$filename")
             else
-              tar -czf "dist/whale_${version}_${os}_${arch}.tar.gz" -C dist "$filename"
+              tar -czf "dist/whale_${os}_${arch}.tar.gz" -C dist "$filename"
             fi
             rm "dist/$filename"
           done
@@ -63,7 +63,8 @@ jobs:
           test -n "$version"
           tag="v$version"
           if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release $tag already exists; skipping publication."
+            gh release upload "$tag" dist/whale_* --clobber
+            gh release upload "$tag" dist/checksums.txt#checksums-stable.txt --clobber
             exit 0
           fi
           gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "$tag" --generate-notes
